@@ -19,7 +19,7 @@ fn print_usage() {
     println!();
     println!("Commands:");
     println!("  checksum <Luxfile>   Download source and write SHA256 to the recipe");
-    println!("  build <Luxfile>      Download, extract, and compile source");
+    println!("  build <Luxfile>      Download, extract, and compile source (verifies hash)");
     println!("  package <Luxfile>    Build and create a .lux binary package");
     println!("  install <file.lux>   Install a .lux package to the system (requires root)");
     println!("  version              Print version information");
@@ -31,6 +31,7 @@ fn cmd_version() {
     println!("Part of the Ariax project.");
 }
 
+/// Extracts the value of a variable from a shell-like Luxfile.
 fn extract_var(content: &str, var_name: &str) -> Option<String> {
     let prefix = format!("{}=", var_name);
     for line in content.lines() {
@@ -67,15 +68,24 @@ fn cmd_checksum(luxfile_path: &str) {
     println!("Successfully updated {}", luxfile_path);
 }
 
-// Helper function to handle the actual build process
+// Core function to handle the build process securely
 fn compile_recipe(luxfile_path: &str) -> std::path::PathBuf {
     let content = fs::read_to_string(luxfile_path).expect("Failed to read Luxfile");
     let pkgname = extract_var(&content, "pkgname").expect("Missing pkgname");
     let pkgver = extract_var(&content, "pkgver").expect("Missing pkgver");
+    
     let source_url = extract_var(&content, "source")
         .expect("Missing source")
         .replace("$pkgname", &pkgname)
         .replace("$pkgver", &pkgver);
+        
+    let expected_hash = extract_var(&content, "sha256").unwrap_or_default();
+
+    // 1. Security Check: Ensure a hash is provided
+    if expected_hash.is_empty() {
+        eprintln!("error: Luxfile does not specify a sha256 hash. Run 'luxpkg checksum' first.");
+        process::exit(1);
+    }
 
     let workspace = tempdir().expect("Failed to create temp dir");
     println!("Workspace created at: {:?}", workspace.path());
@@ -83,15 +93,40 @@ fn compile_recipe(luxfile_path: &str) -> std::path::PathBuf {
 
     let response = ureq::get(&source_url).call().expect("Download failed");
     let mut reader = response.into_reader();
-    let tar_gz = GzDecoder::new(&mut reader);
-    let mut archive = Archive::new(tar_gz);
     
+    // Read the entire response into memory to hash it before extracting.
+    let mut buffer = Vec::new();
+    if let Err(e) = std::io::copy(&mut reader, &mut buffer) {
+        eprintln!("error: failed to download source: {}", e);
+        process::exit(1);
+    }
+
+    // 2. Verify the hash
+    println!("Verifying SHA256 checksum...");
+    let mut hasher = Sha256::new();
+    hasher.update(&buffer);
+    let actual_hash = hex::encode(hasher.finalize());
+
+    if actual_hash != expected_hash {
+        eprintln!("error: SECURITY ALERT! Checksum mismatch.");
+        eprintln!("Expected: {}", expected_hash);
+        eprintln!("Actual:   {}", actual_hash);
+        eprintln!("The source file may have been tampered with. Aborting.");
+        process::exit(1);
+    }
+    println!("Checksum verified successfully.");
+
+    // 3. Extract the source from the memory buffer
     println!("Extracting source...");
+    let mut cursor = std::io::Cursor::new(buffer);
+    let tar_gz = GzDecoder::new(&mut cursor);
+    let mut archive = Archive::new(tar_gz);
     archive.unpack(workspace.path()).expect("Extraction failed");
 
     let pkg_dir = workspace.path().join("pkgdir");
     fs::create_dir_all(&pkg_dir).expect("Failed to create pkgdir");
 
+    // 4. Execute the recipe
     println!("Executing build recipe for {}...", pkgname);
     let bash_script = format!(
         r#"
@@ -118,6 +153,7 @@ fn compile_recipe(luxfile_path: &str) -> std::path::PathBuf {
     }
     println!("Build completed successfully!");
     
+    // 5. Move to a persistent directory so 'package' can use it
     let persistent_pkg_dir = std::env::temp_dir().join(format!("luxpkg-pkg-{}", pkgname));
     if persistent_pkg_dir.exists() {
         fs::remove_dir_all(&persistent_pkg_dir).unwrap();
@@ -192,8 +228,6 @@ fn cmd_install(package_path: &str) {
     let mut archive = Archive::new(zstd_decoder);
     
     println!("Extracting files to / ...");
-    // Note: In a production system, you'd want to extract to a temp dir and 
-    // carefully move files to prevent "tar slip" vulnerabilities.
     if let Err(e) = archive.unpack("/") {
         eprintln!("error: failed to extract package: {}", e);
         process::exit(1);
