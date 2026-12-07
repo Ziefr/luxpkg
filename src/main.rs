@@ -5,9 +5,10 @@
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::process;
-use tar::Archive;
+use tar::{Archive, Builder};
 use tempfile::tempdir;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -19,6 +20,8 @@ fn print_usage() {
     println!("Commands:");
     println!("  checksum <Luxfile>   Download source and write SHA256 to the recipe");
     println!("  build <Luxfile>      Download, extract, and compile source");
+    println!("  package <Luxfile>    Build and create a .lux binary package");
+    println!("  install <file.lux>   Install a .lux package to the system (requires root)");
     println!("  version              Print version information");
     println!("  help                 Show this message");
 }
@@ -28,14 +31,11 @@ fn cmd_version() {
     println!("Part of the Ariax project.");
 }
 
-/// Extracts the value of a variable from a shell-like Luxfile.
-/// E.g., `source="http://..."` returns "http://...".
 fn extract_var(content: &str, var_name: &str) -> Option<String> {
     let prefix = format!("{}=", var_name);
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with(&prefix) {
-            // Remove the prefix and strip any surrounding quotes
             let val = trimmed[prefix.len()..].trim_matches(|c| c == '"' || c == '\'');
             return Some(val.to_string());
         }
@@ -44,25 +44,8 @@ fn extract_var(content: &str, var_name: &str) -> Option<String> {
 }
 
 fn cmd_checksum(luxfile_path: &str) {
-    // 1. Read the Luxfile
-    let content = match fs::read_to_string(luxfile_path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("error: could not read '{}': {}", luxfile_path, e);
-            process::exit(1);
-        }
-    };
-
-    // 2. Extract the source URL
-    let source_url = match extract_var(&content, "source") {
-        Some(url) => url,
-        None => {
-            eprintln!("error: no 'source' variable found in {}", luxfile_path);
-            process::exit(1);
-        }
-    };
-
-    // 3. Expand basic variables ($pkgname, $pkgver)
+    let content = fs::read_to_string(luxfile_path).expect("Failed to read Luxfile");
+    let source_url = extract_var(&content, "source").expect("No 'source' variable found");
     let pkgname = extract_var(&content, "pkgname").unwrap_or_default();
     let pkgver = extract_var(&content, "pkgver").unwrap_or_default();
     
@@ -71,111 +54,45 @@ fn cmd_checksum(luxfile_path: &str) {
         .replace("$pkgver", &pkgver);
 
     println!("Fetching: {}", expanded_url);
-
-    // 4. Download the file
-    let response = match ureq::get(&expanded_url).call() {
-        Ok(resp) => resp,
-        Err(e) => {
-            eprintln!("error: failed to download: {}", e);
-            process::exit(1);
-        }
-    };
-
-    // 5. Read the body and hash it
+    let response = ureq::get(&expanded_url).call().expect("Download failed");
     let mut reader = response.into_reader();
     let mut hasher = Sha256::new();
     
-    if let Err(e) = std::io::copy(&mut reader, &mut hasher) {
-        eprintln!("error: failed to read response body: {}", e);
-        process::exit(1);
-    }
-
-    let hash_bytes = hasher.finalize();
-    let hash_hex = hex::encode(hash_bytes);
+    std::io::copy(&mut reader, &mut hasher).expect("Failed to hash file");
+    let hash_hex = hex::encode(hasher.finalize());
     println!("SHA256:  {}", hash_hex);
 
-    // 6. Write the hash back into the Luxfile
     let updated_content = content.replace("sha256=\"\"", &format!("sha256=\"{}\"", hash_hex));
-    
-    if let Err(e) = fs::write(luxfile_path, updated_content) {
-        eprintln!("error: failed to update '{}': {}", luxfile_path, e);
-        process::exit(1);
-    }
-    
+    fs::write(luxfile_path, updated_content).expect("Failed to write Luxfile");
     println!("Successfully updated {}", luxfile_path);
 }
 
-fn cmd_build(luxfile_path: &str) {
-    // 1. Read and parse the Luxfile
-    let content = match fs::read_to_string(luxfile_path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("error: could not read '{}': {}", luxfile_path, e);
-            process::exit(1);
-        }
-    };
+// Helper function to handle the actual build process
+fn compile_recipe(luxfile_path: &str) -> std::path::PathBuf {
+    let content = fs::read_to_string(luxfile_path).expect("Failed to read Luxfile");
+    let pkgname = extract_var(&content, "pkgname").expect("Missing pkgname");
+    let pkgver = extract_var(&content, "pkgver").expect("Missing pkgver");
+    let source_url = extract_var(&content, "source")
+        .expect("Missing source")
+        .replace("$pkgname", &pkgname)
+        .replace("$pkgver", &pkgver);
 
-    let pkgname = extract_var(&content, "pkgname").unwrap_or_else(|| {
-        eprintln!("error: missing 'pkgname' in Luxfile");
-        process::exit(1);
-    });
-    
-    let pkgver = extract_var(&content, "pkgver").unwrap_or_else(|| {
-        eprintln!("error: missing 'pkgver' in Luxfile");
-        process::exit(1);
-    });
-
-    let source_url = extract_var(&content, "source").unwrap_or_else(|| {
-        eprintln!("error: missing 'source' in Luxfile");
-        process::exit(1);
-    }).replace("$pkgname", &pkgname).replace("$pkgver", &pkgver);
-
-    // 2. Create a temporary workspace
-    let workspace = match tempdir() {
-        Ok(dir) => dir,
-        Err(e) => {
-            eprintln!("error: could not create temporary workspace: {}", e);
-            process::exit(1);
-        }
-    };
-    
+    let workspace = tempdir().expect("Failed to create temp dir");
     println!("Workspace created at: {:?}", workspace.path());
     println!("Downloading: {}", source_url);
 
-    // 3. Download the source
-    let response = match ureq::get(&source_url).call() {
-        Ok(resp) => resp,
-        Err(e) => {
-            eprintln!("error: failed to download: {}", e);
-            process::exit(1);
-        }
-    };
-
-    // 4. Extract the .tar.gz into the workspace
+    let response = ureq::get(&source_url).call().expect("Download failed");
     let mut reader = response.into_reader();
     let tar_gz = GzDecoder::new(&mut reader);
     let mut archive = Archive::new(tar_gz);
     
     println!("Extracting source...");
-    if let Err(e) = archive.unpack(workspace.path()) {
-        eprintln!("error: failed to extract archive: {}", e);
-        process::exit(1);
-    }
+    archive.unpack(workspace.path()).expect("Extraction failed");
 
-    // 5. Prepare directories for the recipe
-    let src_dir = workspace.path().join(format!("{}-{}", pkgname, pkgver));
     let pkg_dir = workspace.path().join("pkgdir");
-    
-    if let Err(e) = fs::create_dir_all(&pkg_dir) {
-        eprintln!("error: failed to create pkgdir: {}", e);
-        process::exit(1);
-    }
+    fs::create_dir_all(&pkg_dir).expect("Failed to create pkgdir");
 
-    println!("Source extracted to: {:?}", src_dir);
     println!("Executing build recipe for {}...", pkgname);
-
-    // 6. Execute the recipe using Bash
-    // We pass the environment variables and source the Luxfile.
     let bash_script = format!(
         r#"
         set -e
@@ -183,35 +100,124 @@ fn cmd_build(luxfile_path: &str) {
         export pkgdir="{}"
         export pkgname="{}"
         export pkgver="{}"
-        
         source "{}"
-        
         if declare -f prepare > /dev/null; then prepare; fi
         if declare -f build > /dev/null; then build; fi
         if declare -f check > /dev/null; then check; fi
         if declare -f install > /dev/null; then install; fi
         "#,
-        workspace.path().display(),
-        pkg_dir.display(),
-        pkgname,
-        pkgver,
-        luxfile_path
+        workspace.path().display(), pkg_dir.display(), pkgname, pkgver, luxfile_path
     );
 
     let status = std::process::Command::new("bash")
-        .arg("-c")
-        .arg(&bash_script)
-        .status()
-        .expect("Failed to execute bash");
+        .arg("-c").arg(&bash_script).status().expect("Bash failed");
 
     if !status.success() {
         eprintln!("error: build recipe failed");
         process::exit(1);
     }
-
     println!("Build completed successfully!");
+    
+    let persistent_pkg_dir = std::env::temp_dir().join(format!("luxpkg-pkg-{}", pkgname));
+    if persistent_pkg_dir.exists() {
+        fs::remove_dir_all(&persistent_pkg_dir).unwrap();
+    }
+    fs::create_dir_all(&persistent_pkg_dir).unwrap();
+    
+    let cp_status = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(format!("{}/.", pkg_dir.display()))
+        .arg(&persistent_pkg_dir)
+        .status().expect("cp failed");
+        
+    if !cp_status.success() {
+        eprintln!("error: failed to copy pkgdir");
+        process::exit(1);
+    }
+
+    persistent_pkg_dir
+}
+
+fn cmd_build(luxfile_path: &str) {
+    let pkg_dir = compile_recipe(luxfile_path);
     println!("Files would be installed from: {:?}", pkg_dir);
-    println!("(Note: Actual system installation is the next milestone.)");
+    println!("(Note: Use 'luxpkg package' to create a distributable binary package.)");
+}
+
+fn cmd_package(luxfile_path: &str) {
+    let content = fs::read_to_string(luxfile_path).expect("Failed to read Luxfile");
+    let pkgname = extract_var(&content, "pkgname").expect("Missing pkgname");
+    let pkgver = extract_var(&content, "pkgver").expect("Missing pkgver");
+    
+    println!("--- Starting package process for {} ---", pkgname);
+    let pkg_dir = compile_recipe(luxfile_path);
+
+    let package_filename = format!("{}-{}.lux", pkgname, pkgver);
+    let package_path = env::current_dir().unwrap().join(&package_filename);
+    
+    println!("Creating package: {:?}", package_path);
+    let tar_file = File::create(&package_path).expect("Failed to create package file");
+    let zstd_encoder = zstd::Encoder::new(tar_file, 3).expect("Failed to create zstd encoder");
+    let mut tar_builder = Builder::new(zstd_encoder);
+
+    let luxinfo_content = format!("pkgname={}\npkgver={}\n", pkgname, pkgver);
+    let mut header = tar::Header::new_gnu();
+    header.set_size(luxinfo_content.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar_builder.append_data(&mut header, ".LUXINFO", luxinfo_content.as_bytes())
+        .expect("Failed to add .LUXINFO to package");
+
+    println!("Packing files from: {:?}", pkg_dir);
+    tar_builder.append_dir_all(".", &pkg_dir).expect("Failed to pack pkgdir");
+
+    let zstd_encoder = tar_builder.into_inner().expect("Failed to finish tar");
+    zstd_encoder.finish().expect("Failed to finish zstd");
+
+    println!("Successfully created package: {}", package_filename);
+}
+
+fn cmd_install(package_path: &str) {
+    println!("Installing package: {}", package_path);
+    
+    let file = match File::open(package_path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("error: could not open package '{}': {}", package_path, e);
+            process::exit(1);
+        }
+    };
+
+    let zstd_decoder = zstd::Decoder::new(file).expect("Failed to create zstd decoder");
+    let mut archive = Archive::new(zstd_decoder);
+    
+    println!("Extracting files to / ...");
+    // Note: In a production system, you'd want to extract to a temp dir and 
+    // carefully move files to prevent "tar slip" vulnerabilities.
+    if let Err(e) = archive.unpack("/") {
+        eprintln!("error: failed to extract package: {}", e);
+        process::exit(1);
+    }
+
+    let db_dir = "/var/lib/luxpkg";
+    if let Err(e) = fs::create_dir_all(db_dir) {
+        eprintln!("error: failed to create database directory: {}", e);
+        process::exit(1);
+    }
+    
+    let db_file = format!("{}/installed.txt", db_dir);
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(db_file)
+        .expect("Failed to open database file");
+        
+    if let Err(e) = writeln!(file, "{}", package_path) {
+        eprintln!("error: failed to update database: {}", e);
+        process::exit(1);
+    }
+
+    println!("Successfully installed {}!", package_path);
 }
 
 fn main() {
@@ -225,18 +231,20 @@ fn main() {
     match args[1].as_str() {
         "version" => cmd_version(),
         "checksum" => {
-            if args.len() < 3 {
-                eprintln!("error: 'checksum' requires a Luxfile path");
-                process::exit(1);
-            }
+            if args.len() < 3 { eprintln!("error: missing Luxfile"); process::exit(1); }
             cmd_checksum(&args[2]);
         }
         "build" => {
-            if args.len() < 3 {
-                eprintln!("error: 'build' requires a Luxfile path");
-                process::exit(1);
-            }
+            if args.len() < 3 { eprintln!("error: missing Luxfile"); process::exit(1); }
             cmd_build(&args[2]);
+        }
+        "package" => {
+            if args.len() < 3 { eprintln!("error: missing Luxfile"); process::exit(1); }
+            cmd_package(&args[2]);
+        }
+        "install" => {
+            if args.len() < 3 { eprintln!("error: missing .lux package"); process::exit(1); }
+            cmd_install(&args[2]);
         }
         "help" | "--help" | "-h" => print_usage(),
         other => {
