@@ -3,3 +3,6 @@
 # ignore some catalyst configurations and generated files
 *.spec
 releng/
+recipes/
+ariax-stage*.spec
+releng/
