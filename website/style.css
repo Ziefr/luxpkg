@@ -1,0 +1,64 @@
+/* A simple, terminal-inspired stylesheet for Ariax */
+
+body {
+    background-color: #1a1a1a;
+    color: #e0e0e0;
+    font-family: 'Courier New', Courier, monospace;
+    line-height: 1.6;
+    max-width: 800px;
+    margin: 0 auto;
+    padding: 2rem;
+}
+
+header {
+    border-bottom: 1px solid #333;
+    padding-bottom: 1rem;
+    margin-bottom: 2rem;
+}
+
+h1 {
+    color: #ffffff;
+    margin-bottom: 0.2rem;
+    font-size: 2.5rem;
+}
+
+.subtitle {
+    color: #888;
+    font-size: 1.1rem;
+    margin-top: 0;
+}
+
+h2 {
+    color: #ffffff;
+    margin-top: 2rem;
+    font-size: 1.3rem;
+    border-bottom: 1px dotted #444;
+    padding-bottom: 0.3rem;
+}
+
+ul {
+    list-style-type: square;
+    padding-left: 1.5rem;
+}
+
+li {
+    margin-bottom: 0.5rem;
+}
+
+a {
+    color: #6db3f2;
+    text-decoration: none;
+}
+
+a:hover {
+    text-decoration: underline;
+}
+
+footer {
+    margin-top: 4rem;
+    padding-top: 1rem;
+    border-top: 1px solid #333;
+    color: #666;
+    font-size: 0.9rem;
+    text-align: center;
+}
